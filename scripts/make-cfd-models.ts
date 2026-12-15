@@ -7,23 +7,24 @@
  * (protect-models encrypts everything in models-src/, so keep your CAD
  * originals there too when you re-run it.)
  *
- * No CAD involved: every scene is built from the physics it illustrates,
- * so the pictures are honest sketches of the cases, not decoration.
+ * The two CFD cases are 2-D, so they are drawn as one-cell-thick slabs
+ * (OpenFOAM's empty front/back patches), coloured from the physics:
  *
- *  - openfoam-solvers: Rayleigh-Benard convection in a box, the kind of case
- *    buoyantBoussinesqPimpleFoam / buoyantIcoHeatFoam solve. blockMesh grid
- *    graded towards the hot and cold walls, temperature on the back wall,
- *    and helical streamtubes through two counter-rotating rolls
- *    (psi = sin(pi x) sin(pi y)), coloured by temperature.
- *  - airfoil-shape-optimization: diamond airfoil at Mach 2. The slice is
- *    coloured by pressure from exact oblique-shock (theta-beta-M) and
- *    Prandtl-Meyer relations, with a structured mesh clustered at the body
- *    and the RL agent's earlier candidate shapes as ghost outlines.
- *  - heat-sink-optimisation: the optimised sink (10.56 mm fin gap), fins
- *    coloured by the 1-D fin equation T(x) = cosh(m(L-x))/cosh(mL), and
- *    air streamtubes between the fins warming along the channel.
+ *  - openfoam-solvers: 2-D Rayleigh-Benard cavity, the case type the repo's
+ *    buoyant solvers target. Graded blockMesh grid, temperature field, and
+ *    the closed streamlines of two counter-rotating rolls
+ *    (psi = sin(pi x) sin(pi y)) coloured by temperature.
+ *  - airfoil-shape-optimization: the diamond airfoil at Mach 3, matched to
+ *    the Fluent result (see airfoil()). Exact oblique-shock (theta-beta-M)
+ *    and Prandtl-Meyer field on both sides, Fluent-style rainbow, and the
+ *    RL agent's earlier candidate shapes as outlines.
+ *  - heat-sink-optimisation: the real sink, extruded from a section of the
+ *    SolidWorks STEP (models-src/heat-sink-optimisation/profile.json, made
+ *    by scripts/step-profile.py, gitignored like all CAD). 16 power devices,
+ *    fins coloured by the 1-D fin equation, air streamtubes per channel.
  */
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { ShapeUtils, Vector2 } from "three";
 import { Document, NodeIO, Primitive, type Material, type Node } from "@gltf-transform/core";
 import { KHRMaterialsUnlit } from "@gltf-transform/extensions";
 
@@ -49,7 +50,6 @@ const hot = (t: number) => ramp(["#2b1d4a", "#7a2a6b", "#c8433e", "#f08a3c", "#f
 /** Blue-to-red without the pale middle, for thin streamtubes that must read. */
 const airRamp = (t: number) => ramp(["#2f5fd0", "#5a63c4", "#9a5aa8", "#d24f4f", "#f07a3a"], t);
 const SLATE = toLin(hex("#8fa3b0"));
-const METAL = toLin(hex("#9aa7b1"));
 
 // ---------- geometry builder ----------
 class Geo {
@@ -205,308 +205,367 @@ const boxEdges = (l: Lines, a: V3, b: V3) => {
     l.seg(p, q);
 };
 
-// =====================================================================
-// 1. OpenFOAM: Rayleigh-Benard rolls in a heated box
-// =====================================================================
-async function openfoam() {
-  const s = new Scene();
-  // Domain x in [0, 2] (two rolls), y in [0, 1] (up), z in [-0.6, 0.6] (depth).
-  const LX = 2, LY = 1, Z0 = -0.6, Z1 = 0.6;
-  const psi = (x: number, y: number) => Math.sin(Math.PI * x) * Math.sin(Math.PI * y);
-  // Conduction profile + roll perturbation; hot where the fluid rises.
-  const T = (x: number, y: number) => 1 - y - 0.38 * Math.cos(Math.PI * x) * Math.sin(Math.PI * y);
-  const tCol = (t: number) => coolwarm((t + 0.25) / 1.5);
+/** Fluent-style rainbow (blue-cyan-green-yellow-red), to match the solver's own contours. */
+const rainbow = (t: number) => ramp(["#0000ff", "#00a2ff", "#00ffd5", "#2bff2b", "#e8ff00", "#ffb000", "#ff0000"], t);
+const DARK = toLin([0.04, 0.05, 0.07]);
 
-  // Back wall: temperature field, slightly transparent.
-  const wall = new Geo();
-  wall.grid([0, 0, Z0], [LX, 0, 0], [0, LY, 0], 120, 60, (a, b) => tCol(T(a * LX, b * LY)), [0, 0, 1]);
-  s.addGeo(wall, s.material({ unlit: true, alpha: 0.85, doubleSided: true }));
-
-  // Hot floor and cold lid (lid see-through so the rolls show).
-  const floor = new Geo();
-  floor.box([0, -0.04, Z0], [LX, 0, Z1], () => coolwarm(0.97));
-  s.addGeo(floor, s.material({ rough: 0.45, metal: 0.2 }));
-  const lid = new Geo();
-  lid.box([0, LY, Z0], [LX, LY + 0.02, Z1], () => coolwarm(0.05));
-  s.addGeo(lid, s.material({ alpha: 0.28, rough: 0.2 }));
-
-  // blockMesh grid on the back wall: uniform in x, graded to both walls in y.
-  const grid = new Lines();
-  const NXg = 32, NYg = 18;
-  const yg = (j: number) => 0.5 - 0.5 * Math.cos((Math.PI * j) / NYg); // clustered at y = 0 and 1
-  const zw = Z0 + 0.002;
-  for (let i = 0; i <= NXg; i++) grid.seg([(i / NXg) * LX, 0, zw], [(i / NXg) * LX, LY, zw]);
-  for (let j = 0; j <= NYg; j++) grid.seg([0, yg(j), zw], [LX, yg(j), zw]);
-  // same grading drawn faintly on the floor (z direction) to read as 3-D hexes
-  for (let k = 0; k <= 12; k++) grid.seg([0, 0.001, Z0 + (k / 12) * (Z1 - Z0)], [LX, 0.001, Z0 + (k / 12) * (Z1 - Z0)]);
-  s.addLines(grid, s.material({ color: toLin([0.05, 0.06, 0.08]), alpha: 0.45, unlit: true }));
-
-  // Domain edges.
-  const edges = new Lines();
-  boxEdges(edges, [0, 0, Z0], [LX, LY, Z1]);
-  s.addLines(edges, s.material({ color: SLATE, unlit: true }));
-
-  // Helical streamtubes: follow a psi contour in (x, y) while drifting in z.
-  const tubes = new Geo();
-  for (const roll of [0, 1]) {
-    const cx = roll + 0.5;
-    for (const [level, z0, turns] of [
-      [0.25, -0.5, 3],
-      [0.55, -0.3, 2.5],
-      [0.82, -0.45, 3.5],
-    ] as [number, number, number][]) {
-      // psi contour around the roll centre, by bisection along rays
-      const pts: V3[] = [];
-      const cols: RGB[] = [];
-      const steps = Math.round(90 * turns);
-      for (let k = 0; k <= steps; k++) {
-        const th = (2 * Math.PI * k * (roll ? -1 : 1)) / 90; // counter-rotating
-        let lo = 0, hi = 0.5; // |psi| falls from 1 at the centre to 0 at r = 0.5
-        const f = (r: number) => Math.abs(psi(cx + r * Math.cos(th), 0.5 + r * Math.sin(th))) - level;
-        for (let it = 0; it < 30; it++) {
-          const mid = (lo + hi) / 2;
-          if (f(mid) > 0) lo = mid;
-          else hi = mid;
-        }
-        const r = (lo + hi) / 2;
-        const x = cx + r * Math.cos(th);
-        const y = 0.5 + r * Math.sin(th);
-        const z = z0 + (k / steps) * 0.95;
-        pts.push([x, y, z]);
-        cols.push(airRamp(0.5 + (T(x, y) - 0.5) * 1.6));
-      }
-      tubes.tube(pts, 0.013, cols);
-    }
-  }
-  s.addGeo(tubes, s.material({ rough: 0.35 }));
-  await s.write("models-src/openfoam-solvers/rayleigh-benard.glb");
+/** A 2-D domain drawn as a one-cell-thick slab (OpenFOAM's "empty" front/back). */
+function slab(s: Scene, x0: number, x1: number, y0: number, y1: number, th: number, nu: number, nv: number,
+  colour: (x: number, y: number) => RGB) {
+  // One double-sided field plane on the mid-plane (half the download of two
+  // faces); the rim and edges give it its one-cell thickness.
+  const face = new Geo();
+  face.grid([x0, y0, 0], [x1 - x0, 0, 0], [0, y1 - y0, 0], nu, nv, (a, b) => colour(x0 + a * (x1 - x0), y0 + b * (y1 - y0)), [0, 0, 1]);
+  s.addGeo(face, s.material({ unlit: true, doubleSided: true }));
+  const rim = new Geo();
+  rim.box([x0, y0 - 1e-4, -th / 2], [x1, y0, th / 2], () => DARK);
+  rim.box([x0, y1, -th / 2], [x1, y1 + 1e-4, th / 2], () => DARK);
+  rim.box([x0 - 1e-4, y0, -th / 2], [x0, y1, th / 2], () => DARK);
+  rim.box([x1, y0, -th / 2], [x1 + 1e-4, y1, th / 2], () => DARK);
+  s.addGeo(rim, s.material({ unlit: true }));
+  const e = new Lines();
+  boxEdges(e, [x0, y0, -th / 2], [x1, y1, th / 2]);
+  s.addLines(e, s.material({ color: SLATE, unlit: true }));
 }
 
 // =====================================================================
-// 2. Diamond airfoil at Mach 2, RL shape optimisation
+// 1. OpenFOAM: 2-D Rayleigh-Benard cavity (one cell thick, empty patches)
+// =====================================================================
+async function openfoam() {
+  const s = new Scene();
+  const LX = 2, LY = 1, TH = 0.06;
+  const psi = (x: number, y: number) => Math.sin(Math.PI * x) * Math.sin(Math.PI * y);
+  // Conduction profile + roll perturbation; hot where the fluid rises.
+  const T = (x: number, y: number) => 1 - y - 0.38 * Math.cos(Math.PI * x) * Math.sin(Math.PI * y);
+  slab(s, 0, LX, 0, LY, TH, 160, 80, (x, y) => coolwarm((T(x, y) + 0.25) / 1.5));
+
+  // Hot and cold wall patches.
+  const walls = new Geo();
+  walls.box([0, -0.035, -TH / 2 - 0.004], [LX, 0, TH / 2 + 0.004], () => coolwarm(0.98));
+  walls.box([0, LY, -TH / 2 - 0.004], [LX, LY + 0.035, TH / 2 + 0.004], () => coolwarm(0.03));
+  s.addGeo(walls, s.material({ rough: 0.4 }));
+
+  // blockMesh grid on both faces: uniform in x, graded to the hot/cold walls in y.
+  const grid = new Lines();
+  const NXg = 40, NYg = 20;
+  const yg = (j: number) => 0.5 - 0.5 * Math.cos((Math.PI * j) / NYg);
+  for (const z of [0.002, -0.002]) {
+    for (let i = 0; i <= NXg; i++) grid.seg([(i / NXg) * LX, 0, z], [(i / NXg) * LX, LY, z]);
+    for (let j = 0; j <= NYg; j++) grid.seg([0, yg(j), z], [LX, yg(j), z]);
+  }
+  s.addLines(grid, s.material({ color: DARK, alpha: 0.4, unlit: true }));
+
+  // Closed streamlines (psi contours) of the two counter-rotating rolls, on the front face.
+  const tubes = new Geo();
+  for (const z of [0.011, -0.011])
+    for (const cx of [0.5, 1.5])
+      for (const level of [0.15, 0.4, 0.65, 0.88]) {
+        const pts: V3[] = [];
+        const cols: RGB[] = [];
+        for (let k = 0; k <= 120; k++) {
+          const th = (2 * Math.PI * k) / 120;
+          let lo = 0, hi = 0.5; // |psi| falls from 1 at the roll centre to 0 at r = 0.5
+          for (let it = 0; it < 30; it++) {
+            const mid = (lo + hi) / 2;
+            if (Math.abs(psi(cx + mid * Math.cos(th), 0.5 + mid * Math.sin(th))) > level) lo = mid;
+            else hi = mid;
+          }
+          const r = (lo + hi) / 2;
+          const x = cx + r * Math.cos(th), y = 0.5 + r * Math.sin(th);
+          pts.push([x, y, z]);
+          cols.push(airRamp(0.5 + (T(x, y) - 0.5) * 1.6));
+        }
+        tubes.tube(pts, 0.009, cols, 5);
+      }
+  s.addGeo(tubes, s.material({ rough: 0.35 }));
+  await s.write("models-src/openfoam-solvers/rayleigh-benard-2d.glb");
+}
+
+// =====================================================================
+// 2. Diamond airfoil, Mach 3, 2-D: exact shock-expansion field
 // =====================================================================
 const G = 1.4;
-function betaFromTheta(M: number, th: number) {
-  // Weak-shock root of the theta-beta-M relation. f > 0 at the Mach angle
-  // and falls with beta, so bracket the first sign change, then bisect.
-  const f = (b: number) =>
-    2 / Math.tan(b) * ((M * M * Math.sin(b) ** 2 - 1) / (M * M * (G + Math.cos(2 * b)) + 2)) - Math.tan(th);
+function shockBeta(M: number, th: number) {
+  // weak root of theta-beta-M: f < 0 at the Mach angle, rises through 0
+  const f = (b: number) => (2 / Math.tan(b)) * ((M * M * Math.sin(b) ** 2 - 1) / (M * M * (G + Math.cos(2 * b)) + 2)) - Math.tan(th);
   let lo = Math.asin(1 / M) + 1e-9, hi = lo;
-  while (hi < Math.PI / 2 && f(hi) < 0) { lo = hi; hi += 0.001; }
-  for (let i = 0; i < 60; i++) {
-    const m = (lo + hi) / 2;
-    if (f(m) < 0) lo = m; else hi = m;
-  }
+  while (hi < Math.PI / 2 && f(hi) < 0) { lo = hi; hi += 0.0005; }
+  for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if (f(m) < 0) lo = m; else hi = m; }
   return (lo + hi) / 2;
 }
 const nu = (M: number) =>
   Math.sqrt((G + 1) / (G - 1)) * Math.atan(Math.sqrt(((G - 1) / (G + 1)) * (M * M - 1))) - Math.atan(Math.sqrt(M * M - 1));
 function Mfromnu(v: number) {
-  let lo = 1, hi = 10;
-  for (let i = 0; i < 60; i++) {
-    const m = (lo + hi) / 2;
-    if (nu(m) < v) lo = m; else hi = m;
-  }
+  let lo = 1, hi = 50;
+  for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if (nu(m) < v) lo = m; else hi = m; }
   return (lo + hi) / 2;
 }
-const p0ratio = (M: number) => (1 + ((G - 1) / 2) * M * M) ** (G / (G - 1)); // p0/p
+const p0p = (M: number) => (1 + ((G - 1) / 2) * M * M) ** (G / (G - 1)); // p0/p
+type State = { M: number; p: number; dir: number }; // dir: flow angle, rad, + = towards the surface's outward side
+type Wave =
+  | { kind: "shock"; at: [number, number]; angle: number; after: State }
+  | { kind: "fan"; at: [number, number]; a1: number; a2: number; before: State }
+  | { kind: "none" };
+/** Turn a supersonic state by d (rad, + = compression), centred at point c. */
+function turn(st: State, d: number, c: [number, number]): [Wave, State] {
+  if (d > 1e-9) {
+    const b = shockBeta(st.M, d);
+    const Mn = st.M * Math.sin(b);
+    const pr = 1 + ((2 * G) / (G + 1)) * (Mn * Mn - 1);
+    const Mn2 = Math.sqrt((1 + ((G - 1) / 2) * Mn * Mn) / (G * Mn * Mn - (G - 1) / 2));
+    const after = { M: Mn2 / Math.sin(b - d), p: st.p * pr, dir: st.dir + d };
+    return [{ kind: "shock", at: c, angle: st.dir + b, after }, after];
+  }
+  if (d < -1e-9) {
+    const M2 = Mfromnu(nu(st.M) - d);
+    const after = { M: M2, p: (st.p * p0p(st.M)) / p0p(M2), dir: st.dir + d };
+    return [{ kind: "fan", at: c, a1: st.dir + Math.asin(1 / st.M), a2: after.dir + Math.asin(1 / M2), before: st }, after];
+  }
+  return [{ kind: "none" }, st];
+}
+/** Pressure inside a centred Prandtl-Meyer fan along the ray at angle phi. */
+function fanP(w: Extract<Wave, { kind: "fan" }>, phi: number) {
+  let lo = w.before.M, hi = 50;
+  for (let i = 0; i < 50; i++) {
+    const M = (lo + hi) / 2;
+    const ang = w.before.dir - (nu(M) - nu(w.before.M)) + Math.asin(1 / M);
+    if (ang > phi) lo = M; else hi = M;
+  }
+  const M = (lo + hi) / 2;
+  return (w.before.p * p0p(w.before.M)) / p0p(M);
+}
 
 async function airfoil() {
   const s = new Scene();
-  const M1 = 2.0;
-  const tc = 0.1; // thickness-to-chord of the final design
-  const half = Math.atan(tc); // half-angle of the diamond (max thickness at mid-chord)
+  // Matched to the Fluent Mach 3 contour: its extremes (1.484e5 / 3.574e4 Pa,
+  // ratio 4.15) and the undisturbed region over the upper front face give
+  // deflection 2*eps = 9.12 deg with the upper front face parallel to the
+  // flow, i.e. alpha = eps = 4.56 deg, t/c = 0.080, p_inf ~ 76.6 kPa.
+  const M1 = 3.0, eps = (4.56 * Math.PI) / 180, alpha = eps;
+  const h = 0.5 * Math.tan(eps);
+  // body frame -> flow frame: nose up by alpha about the leading edge
+  const rot = (x: number, y: number): [number, number] => [x * Math.cos(alpha) + y * Math.sin(alpha), -x * Math.sin(alpha) + y * Math.cos(alpha)];
+  const LE = rot(0, 0), UP = rot(0.5, h), TE = rot(1, 0), LO = rot(0.5, -h);
 
-  // Upper surface, by symmetry the lower one mirrors it.
-  const b1 = betaFromTheta(M1, half);
-  const Mn1 = M1 * Math.sin(b1);
-  const p2p1 = 1 + ((2 * G) / (G + 1)) * (Mn1 * Mn1 - 1);
-  const Mn2 = Math.sqrt((1 + ((G - 1) / 2) * Mn1 * Mn1) / (G * Mn1 * Mn1 - (G - 1) / 2));
-  const M2 = Mn2 / Math.sin(b1 - half);
-  const M3 = Mfromnu(nu(M2) + 2 * half); // expansion through 2 x half-angle at the shoulder
-  const p3p1 = p2p1 * (p0ratio(M2) / p0ratio(M3));
-  const mu2 = Math.asin(1 / M2), mu3 = Math.asin(1 / M3);
-  // Trailing-edge shock turns the flow back to axial.
-  const bT = betaFromTheta(M3, half);
-  const p4p3 = 1 + ((2 * G) / (G + 1)) * ((M3 * Math.sin(bT)) ** 2 - 1);
-  const p4p1 = p3p1 * p4p3;
-  console.log(`  M1 ${M1}  beta ${(b1 * 180 / Math.PI).toFixed(1)} deg  M2 ${M2.toFixed(3)} p2/p1 ${p2p1.toFixed(3)}  M3 ${M3.toFixed(3)} p3/p1 ${p3p1.toFixed(3)}  p4/p1 ${p4p1.toFixed(3)}`);
-
-  // Region pressure at a point (x, |y|), chord [0, 1], shoulder at (0.5, tc/2).
-  const pAt = (x: number, yy: number) => {
-    const y = Math.abs(yy);
-    if (x < 0 || y > x * Math.tan(b1)) {
-      // upstream of the leading-edge shock (or above it)
+  // One side of the airfoil, in a frame where that side is "up" (y mirrored for the lower side).
+  function side(sg: 1 | -1) {
+    const m = (p: [number, number]): [number, number] => [p[0], sg * p[1]];
+    const sh = m(sg > 0 ? UP : LO), te = m(TE);
+    const fwd = Math.atan2(sh[1], sh[0]); // front face angle
+    const aft = Math.atan2(te[1] - sh[1], te[0] - sh[0]); // rear face angle
+    const s1: State = { M: M1, p: 1, dir: 0 };
+    const [w1, s2] = turn(s1, fwd, [0, 0]);
+    const [w2, s3] = turn(s2, aft - fwd, sh);
+    const [w3, s4] = turn(s3, -aft, te);
+    return { waves: [w1, w2, w3], states: [s1, s2, s3, s4], sh, te };
+  }
+  const sides = { 1: side(1), [-1]: side(-1) } as Record<1 | -1, ReturnType<typeof side>>;
+  const downstreamOf = (w: Wave, x: number, y: number) => {
+    if (w.kind === "none") return true;
+    const [cx, cy] = w.at;
+    const a = w.kind === "shock" ? w.angle : w.a2;
+    return Math.cos(a) * (y - cy) - Math.sin(a) * (x - cx) < 0; // right of the ray
+  };
+  const pAt = (x: number, y0: number) => {
+    // which side: above/below the chord line through LE-TE (extended)
+    const sg: 1 | -1 = y0 >= x * Math.tan(-alpha) ? 1 : -1;
+    const y = sg * y0;
+    const S = sides[sg];
+    const [w1, w2, w3] = S.waves;
+    const st = S.states;
+    // after the trailing-edge wave?
+    if (w3.kind !== "none" && x > S.te[0] && downstreamOf(w3, x, y)) return st[3].p;
+    if (w3.kind === "none" && x > S.te[0] && y < S.te[1] + (x - S.te[0]) * Math.tan(st[3].dir + Math.asin(1 / st[3].M))) {
+      // no TE wave: region 4 = region 3 continued
+    }
+    // inside / after the shoulder wave
+    if (x > S.sh[0] - 1e-9 || w2.kind === "fan") {
+      if (w2.kind === "fan") {
+        const phi = Math.atan2(y - S.sh[1], x - S.sh[0]);
+        if (x >= S.sh[0] && phi <= w2.a1 && phi >= w2.a2) return fanP(w2, phi);
+        if (x >= S.sh[0] && phi < w2.a2) return st[2].p;
+      } else if (downstreamOf(w2, x, y) && x >= S.sh[0]) return st[2].p;
+    }
+    // inside / after the leading-edge wave
+    if (w1.kind === "fan") {
+      const phi = Math.atan2(y, x);
+      if (x >= 0 && phi <= w1.a1 && phi >= w1.a2) return fanP(w1, phi);
+      if (x >= 0 && phi < w1.a2) return st[1].p;
       return 1;
     }
-    const sx = 0.5, sy = tc / 2;
-    if (x < sx) return p2p1;
-    if (x > 1 && y < (x - 1) * Math.tan(bT)) return p4p1;
-    // expansion fan centred at the shoulder: first ray at mu2 from the
-    // pre-fan flow direction (+half), last at mu3 from the post-fan one
-    const ang = Math.atan2(y - sy, x - sx);
-    const a1 = half + mu2, a2 = -half + mu3;
-    if (ang >= a1) return p2p1;
-    if (ang <= a2) return p3p1;
-    const f = (a1 - ang) / (a1 - a2);
-    const Mf = Mfromnu(nu(M2) + f * 2 * half);
-    return p2p1 * (p0ratio(M2) / p0ratio(Mf));
+    if (x >= 0 && downstreamOf(w1, x, y)) return st[1].p;
+    return 1;
   };
-  const pmin = p3p1, pmax = p2p1;
-  const pCol = (p: number) => coolwarm(0.08 + (0.84 * (p - pmin)) / (pmax - pmin));
+  const all = [1, -1].flatMap((k) => sides[k as 1 | -1].states.map((q) => q.p));
+  const pmin = Math.min(...all), pmax = Math.max(...all);
+  console.log(`  airfoil: p/p_inf from ${pmin.toFixed(3)} to ${pmax.toFixed(3)} (Fluent: 0.467-1.938 at p_inf 76.6 kPa)`);
 
-  // Slice plane at z = 0, coloured by pressure (freestream p/p1 = 1 sits mid-scale).
-  const X0 = -0.6, X1 = 1.9, Y0 = -0.75, Y1 = 0.75;
-  const slice = new Geo();
-  slice.grid([X0, Y0, 0], [X1 - X0, 0, 0], [0, Y1 - Y0, 0], 200, 120, (a, b) => {
-    const x = X0 + a * (X1 - X0);
-    const y = Y0 + b * (Y1 - Y0);
-    const yb = x >= 0 && x <= 1 ? (x < 0.5 ? x * tc : (1 - x) * tc) : 0;
-    if (Math.abs(y) < yb) return SLATE;
-    return pCol(pAt(x, y));
-  }, [0, 0, 1]);
-  s.addGeo(slice, s.material({ unlit: true, doubleSided: true, alpha: 0.92 }));
+  const X0 = -0.8, X1 = 2.6, Y0 = -1.0, Y1 = 0.7, TH = 0.03;
+  const inBody = (x: number, y: number) => {
+    // point-in-diamond test in the body frame
+    const bx = x * Math.cos(alpha) - y * Math.sin(alpha), by = x * Math.sin(alpha) + y * Math.cos(alpha);
+    if (bx < 0 || bx > 1) return false;
+    return Math.abs(by) < (bx < 0.5 ? bx : 1 - bx) * 2 * h;
+  };
+  const BODY = toLin(hex("#c9ced3"));
+  slab(s, X0, X1, Y0, Y1, TH, 260, 130, (x, y) => (inBody(x, y) ? BODY : rainbow((pAt(x, y) - pmin) / (pmax - pmin))));
 
-  // Structured mesh lines on the slice: x-lines clustered at LE/TE, y-lines at the wall.
-  const mesh = new Lines();
-  const zl = 0.003;
-  const cluster = (t: number) => Math.sign(t) * (Math.exp(2.2 * Math.abs(t)) - 1) / (Math.exp(2.2) - 1);
-  for (let j = -14; j <= 14; j++) {
-    const y = cluster(j / 14) * Y1;
-    mesh.seg([X0, y, zl], [X1, y, zl]);
-  }
-  const xs = [-0.6, -0.4, -0.25, -0.14, -0.06, 0, 0.04, 0.1, 0.2, 0.3, 0.4, 0.46, 0.5, 0.54, 0.6, 0.7, 0.8, 0.9, 0.96, 1, 1.06, 1.16, 1.3, 1.5, 1.7, 1.9];
-  for (const x of xs) mesh.seg([x, Y0, zl], [x, Y1, zl]);
-  s.addLines(mesh, s.material({ color: toLin([0.04, 0.05, 0.07]), alpha: 0.35, unlit: true }));
-
-  // Shock and expansion-fan rays drawn as thin lines on both sides.
-  const waves = new Lines();
-  for (const sg of [1, -1]) {
-    const L = 1.1;
-    waves.seg([0, 0, 0.006], [L * Math.cos(b1), sg * L * Math.sin(b1), 0.006]);
-    for (let k = 0; k <= 4; k++) {
-      const a = half + mu2 + (k / 4) * (-half + mu3 - (half + mu2));
-      waves.seg([0.5, sg * tc / 2, 0.006], [0.5 + 0.9 * Math.cos(a), sg * (tc / 2 + 0.9 * Math.sin(a)), 0.006]);
-    }
-    waves.seg([1, 0, 0.006], [1 + 0.9 * Math.cos(bT), sg * 0.9 * Math.sin(bT), 0.006]);
-  }
-  s.addLines(waves, s.material({ color: toLin([0.95, 0.96, 0.98]), alpha: 0.8, unlit: true }));
-
-  // The final airfoil: extruded diamond (wing section through the slice).
+  // The airfoil itself, through the slab (light grey, as in Fluent).
   const wing = new Geo();
-  const span = 0.7;
-  const dia = (t: number, xm = 0.5): [number, number][] => [[0, 0], [xm, t / 2], [1, 0], [xm, -t / 2]];
-  const prism = (g: Geo, poly: [number, number][], zA: number, zB: number, c: RGB) => {
-    const n = poly.length;
-    for (let i = 0; i < n; i++) {
-      const [x0, y0] = poly[i];
-      const [x1, y1] = poly[(i + 1) % n];
-      // polygon is clockwise, so the outward normal is the left-hand one
-      const nx = -(y1 - y0), ny = x1 - x0;
-      const l = Math.hypot(nx, ny);
-      const nn: V3 = [nx / l, ny / l, 0];
-      const a = g.vert([x0, y0, zA], nn, c), b = g.vert([x1, y1, zA], nn, c);
-      const cc = g.vert([x1, y1, zB], nn, c), d = g.vert([x0, y0, zB], nn, c);
-      g.tri(a, cc, b);
-      g.tri(a, d, cc);
-    }
-    for (const [z, nz] of [[zA, -1], [zB, 1]] as [number, number][]) {
-      const ids = poly.map(([x, y]) => g.vert([x, y, z], [0, 0, nz], c));
-      if (nz > 0) { g.tri(ids[0], ids[2], ids[1]); g.tri(ids[0], ids[3], ids[2]); }
-      else { g.tri(ids[0], ids[1], ids[2]); g.tri(ids[0], ids[2], ids[3]); }
-    }
-  };
-  prism(wing, dia(tc), -span / 2, span / 2, METAL);
-  s.addGeo(wing, s.material({ metal: 0.1, rough: 0.45 }));
+  const poly: [number, number][] = [LE, UP, TE, LO]; // clockwise
+  const zA = -TH / 2 - 0.003, zB = TH / 2 + 0.003;
+  for (let i = 0; i < 4; i++) {
+    const [x0, y0] = poly[i], [x1, y1] = poly[(i + 1) % 4];
+    const nx = -(y1 - y0), ny = x1 - x0, l = Math.hypot(nx, ny);
+    const n: V3 = [nx / l, ny / l, 0];
+    const a = wing.vert([x0, y0, zA], n, BODY), b = wing.vert([x1, y1, zA], n, BODY);
+    const c = wing.vert([x1, y1, zB], n, BODY), d = wing.vert([x0, y0, zB], n, BODY);
+    wing.tri(a, c, b); wing.tri(a, d, c);
+  }
+  for (const [z, nz] of [[zA, -1], [zB, 1]] as [number, number][]) {
+    const ids = poly.map(([x, y]) => wing.vert([x, y, z], [0, 0, nz], BODY));
+    if (nz > 0) { wing.tri(ids[0], ids[2], ids[1]); wing.tri(ids[0], ids[3], ids[2]); }
+    else { wing.tri(ids[0], ids[1], ids[2]); wing.tri(ids[0], ids[2], ids[3]); }
+  }
+  s.addGeo(wing, s.material({ rough: 0.5 }));
 
-  // Earlier candidates from the optimisation: outlines stacked behind the slice.
+  // Earlier candidates from the RL optimisation: outlines on both faces.
   const ghosts = new Geo();
-  const cands: [number, number][] = [[0.22, 0.3], [0.17, 0.62], [0.14, 0.42], [0.12, 0.55]]; // (t/c, max-thickness x)
+  const cands: [number, number][] = [[0.16, 0.35], [0.13, 0.62], [0.1, 0.42], [0.09, 0.55]]; // (t/c, max-thickness x)
   cands.forEach(([t, xm], i) => {
-    const z = span / 2 + 0.1 + 0.1 * (cands.length - i); // lineage beyond the wing tip, oldest farthest
-    const pts = dia(t, xm).map(([x, y]) => [x, y, z] as V3);
-    pts.push(pts[0]);
-    const c = ramp(["#46525e", "#6a7e8e", "#8ea6b8", "#c3d6e3"], i / (cands.length - 1));
-    // densify edges so the tube frames stay well-behaved at the corners
-    const dense: V3[] = [];
-    for (let k = 0; k < pts.length - 1; k++)
-      for (let m = 0; m < 12; m++) {
-        const f = m / 12;
-        dense.push([pts[k][0] + (pts[k + 1][0] - pts[k][0]) * f, pts[k][1] + (pts[k + 1][1] - pts[k][1]) * f, z]);
-      }
-    dense.push(pts[pts.length - 1]);
-    ghosts.tube(dense, 0.006, dense.map(() => c), 6);
+    const c = ramp(["#2a3038", "#3c4654", "#556273", "#6f8195"], i / (cands.length - 1));
+    for (const z of [0.004, -0.004]) {
+      const corners = ([[0, 0], [xm, t / 2], [1, 0], [xm, -t / 2], [0, 0]] as [number, number][]).map(([x, y]) => rot(x, y));
+      const dense: V3[] = [];
+      for (let k = 0; k < 4; k++)
+        for (let q = 0; q < 10; q++) {
+          const f = q / 10;
+          dense.push([corners[k][0] + (corners[k + 1][0] - corners[k][0]) * f, corners[k][1] + (corners[k + 1][1] - corners[k][1]) * f, z]);
+        }
+      dense.push([corners[4][0], corners[4][1], z]);
+      ghosts.tube(dense, 0.0035, dense.map(() => c), 5);
+    }
   });
   s.addGeo(ghosts, s.material({ unlit: true }));
-
-  await s.write("models-src/airfoil-shape-optimization/diamond-airfoil-m2.glb");
+  await s.write("models-src/airfoil-shape-optimization/diamond-airfoil-m3-2d.glb");
 }
 
 // =====================================================================
-// 3. Heat sink: fin temperatures + channel airflow
+// 3. Heat sink, from the real STEP profile (models-src, never committed)
 // =====================================================================
 async function heatsink() {
+  const src = "models-src/heat-sink-optimisation/profile.json";
+  if (!existsSync(src)) {
+    console.log(`skip heat sink: ${src} not found (extract it from the STEP with scripts/step-profile.py)`);
+    return;
+  }
+  const { profile, length: LZ, devices } = JSON.parse(readFileSync(src, "utf8")) as {
+    profile: [number, number][]; length: number; devices: number[][];
+  };
   const s = new Scene();
-  // mm: base 100 x 8 x 80, fins 1.5 thick, gap 10.56 (the optimum), 40 tall
-  const W = 100, BASE = 8, D = 80, H = 40, TF = 1.5, GAP = 10.56;
-  const pitch = TF + GAP;
-  const nFins = Math.floor((W - TF) / pitch) + 1;
-  const used = TF + (nFins - 1) * pitch;
-  const x0 = (W - used) / 2;
-  const mL = 1.3; // fin parameter m*L for an aluminium fin of this size in forced air
-  const finT = (yy: number) => Math.cosh(mL * (1 - yy / H)) / Math.cosh(mL); // 1 at root, ~0.5 at tip
-  // base slightly hotter over the source in the middle
-  const baseT = (x: number, z: number) => 0.92 + 0.08 * Math.exp(-(((x - W / 2) / 30) ** 2 + ((z - D / 2) / 25) ** 2));
+  // STEP: devices on the base top (y 0..5), fins hang to y = -64. Turn it
+  // 180 deg about z so the fins point up, as a heat sink is usually shown.
+  const fl = ([x, y]: [number, number]): [number, number] => [-x, -y];
+  const P = profile.map(fl);
+  const ymin = Math.min(...P.map((p) => p[1]));
+  const ymax = Math.max(...P.map((p) => p[1]));
+  const baseTop = ymin + 8; // base is 8 mm thick (from the section)
+  const finLen = ymax - baseTop;
+  const dev = devices.map(([x0, , z0, x1, , z1]) => ({ x: -(x0 + x1) / 2, z: (z0 + z1) / 2, x0: -x1, x1: -x0, z0, z1 }));
+  // Base temperature: spreading from the 16 devices; fins: 1-D fin equation.
+  const baseT = (x: number, z: number) => {
+    let q = 0;
+    for (const d of dev) q += Math.exp(-(((x - d.x) / 45) ** 2 + ((z - d.z) / 55) ** 2));
+    return Math.min(1, 0.55 + 0.25 * q);
+  };
+  const mL = 1.3;
+  const tAt = (x: number, y: number, z: number) => {
+    const sFin = Math.min(1, Math.max(0, (y - baseTop) / finLen));
+    return baseT(x, z) * (Math.cosh(mL * (1 - sFin)) / Math.cosh(mL));
+  };
+  const tc = (t: number) => hot(0.22 + (0.78 * (t - 0.25)) / 0.75);
 
-  const metal = new Geo();
-  metal.box([0, 0, 0], [W, BASE, D], (p) => hot(baseT(p[0], p[2])));
-  for (let i = 0; i < nFins; i++) {
-    const xa = x0 + i * pitch;
-    // each fin as a vertical stack so the gradient resolves
-    const NS = 16;
-    for (let k = 0; k < NS; k++) {
-      const ya = BASE + (k / NS) * H, yb = BASE + ((k + 1) / NS) * H;
-      metal.box([xa, ya, 0], [xa + TF, yb, D], (p) => hot(0.92 * finT(p[1] - BASE)));
+  // Extrude the profile: subdivide long edges so the fin gradient resolves.
+  const NZ = 16;
+  const ring: [number, number][] = [];
+  for (let i = 0; i < P.length; i++) {
+    const a = P[i], b = P[(i + 1) % P.length];
+    const n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 12));
+    for (let k = 0; k < n; k++) ring.push([a[0] + ((b[0] - a[0]) * k) / n, a[1] + ((b[1] - a[1]) * k) / n]);
+  }
+  const g = new Geo();
+  // profile is clockwise after the flip? check orientation and pick the outward normal
+  let area = 0;
+  for (let i = 0; i < ring.length; i++) { const a = ring[i], b = ring[(i + 1) % ring.length]; area += a[0] * b[1] - b[0] * a[1]; }
+  const cw = area < 0;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length];
+    const ex = b[0] - a[0], ey = b[1] - a[1], l = Math.hypot(ex, ey) || 1;
+    const n: V3 = cw ? [-ey / l, ex / l, 0] : [ey / l, -ex / l, 0];
+    const base = g.pos.length / 3;
+    for (let k = 0; k <= NZ; k++) {
+      const z = (LZ * k) / NZ;
+      g.vert([a[0], a[1], z], n, tc(tAt(a[0], a[1], z)));
+      g.vert([b[0], b[1], z], n, tc(tAt(b[0], b[1], z)));
+    }
+    for (let k = 0; k < NZ; k++) {
+      const v = base + 2 * k;
+      if (cw) { g.tri(v, v + 2, v + 1); g.tri(v + 1, v + 2, v + 3); }
+      else { g.tri(v, v + 1, v + 2); g.tri(v + 1, v + 3, v + 2); }
     }
   }
-  s.addGeo(metal, s.material({ metal: 0.25, rough: 0.5 }));
+  // End caps.
+  const capTris = ShapeUtils.triangulateShape(ring.map(([x, y]) => new Vector2(x, y)), []);
+  for (const [z, nz] of [[0, -1], [LZ, 1]] as [number, number][]) {
+    const ids = ring.map(([x, y]) => g.vert([x, y, z], [0, 0, nz], tc(tAt(x, y, z))));
+    for (const [a, b, c] of capTris) {
+      // triangulateShape returns CCW triangles; the +z cap faces +z
+      if (nz > 0) g.tri(ids[a], ids[b], ids[c]);
+      else g.tri(ids[a], ids[c], ids[b]);
+    }
+  }
+  s.addGeo(g, s.material({ metal: 0.1, rough: 0.5 }));
 
-  // Power module under the base.
-  const src = new Geo();
-  src.box([W / 2 - 22, -6, D / 2 - 18], [W / 2 + 22, 0, D / 2 + 18], () => toLin(hex("#20242a")));
-  s.addGeo(src, s.material({ rough: 0.8 }));
+  // The 16 power devices (under the base after the flip).
+  const devs = new Geo();
+  for (const d of dev) devs.box([d.x0, ymin - 5, d.z0], [d.x1, ymin, d.z1], () => toLin(hex("#1c1f24")));
+  s.addGeo(devs, s.material({ rough: 0.7 }));
 
-  // Air streamtubes through each gap, warming from inlet (z = -25) to outlet.
+  // Air through the fin channels: find the gaps on a horizontal cut mid-fin.
+  const yc = baseTop + 0.5 * finLen;
+  const xs: number[] = [];
+  for (let i = 0; i < P.length; i++) {
+    const a = P[i], b = P[(i + 1) % P.length];
+    if ((a[1] - yc) * (b[1] - yc) < 0) xs.push(a[0] + ((yc - a[1]) / (b[1] - a[1])) * (b[0] - a[0]));
+  }
+  xs.sort((p, q) => p - q);
+  const gaps: number[] = [];
+  for (let i = 1; i + 1 < xs.length; i += 2) if (xs[i + 1] - xs[i] > 4) gaps.push((xs[i] + xs[i + 1]) / 2);
+  console.log(`  heat sink: ${xs.length / 2} solid spans on the mid-fin cut, ${gaps.length} channels`);
   const air = new Geo();
-  for (let i = 0; i < nFins - 1; i++) {
-    const xc = x0 + i * pitch + TF + GAP / 2;
-    for (const [hy, wob] of [[0.25, 0.6], [0.6, -0.8], [0.9, 0.5]] as [number, number][]) {
+  gaps.forEach((xg, gi) => {
+    if (gi % 2) return;
+    for (const hy of [0.3, 0.75]) {
       const pts: V3[] = [];
       const cols: RGB[] = [];
-      const y = BASE + hy * H;
-      for (let k = 0; k <= 60; k++) {
-        const t = k / 60;
-        const z = -28 + t * (D + 56);
-        const inside = Math.min(1, Math.max(0, (z - 0) / D));
-        pts.push([xc + wob * Math.sin(t * Math.PI * 2 + i), y + 1.2 * Math.sin(t * Math.PI * 3 + i * 0.7), z]);
-        // air heats more near the base, and only inside the channel
-        cols.push(airRamp(0.05 + 0.9 * inside * (1 - 0.45 * hy)));
+      for (let k = 0; k <= 50; k++) {
+        const t = k / 50;
+        // after the +90 deg stand-up below, high z ends at the bottom:
+        // enter there and rise through the channel, warming as it goes
+        const z = LZ + 70 - t * (LZ + 140);
+        const inside = Math.min(1, Math.max(0, (LZ - z) / LZ));
+        pts.push([xg + 0.8 * Math.sin(t * 9 + gi), baseTop + hy * finLen + 1.5 * Math.sin(t * 7 + gi * 0.6), z]);
+        cols.push(airRamp(0.05 + 0.9 * inside * (1 - 0.4 * hy)));
       }
-      air.tube(pts, 0.75, cols, 8);
+      air.tube(pts, 1.4, cols, 6);
     }
-  }
+  });
   s.addGeo(air, s.material({ rough: 0.3 }));
-
-  // Inlet arrows.
-  const arrows = new Lines();
-  for (let i = 0; i < 5; i++) {
-    const x = 12 + i * 19;
-    arrows.poly([[x, BASE + H * 0.55, -44], [x, BASE + H * 0.55, -32]]);
-    arrows.poly([[x - 2, BASE + H * 0.55, -35], [x, BASE + H * 0.55, -32], [x + 2, BASE + H * 0.55, -35]]);
-  }
-  s.addLines(arrows, s.material({ color: airRamp(0), unlit: true }));
-
-  await s.write("models-src/heat-sink-optimisation/heat-sink.glb");
+  // Stand it up (+90 deg about x): the 500 mm length becomes vertical and the
+  // fins face the viewer, so the site's level, auto-rotating camera sees the
+  // fin comb, the channels and, from behind, the devices.
+  s.root.setRotation([Math.SQRT1_2, 0, 0, Math.SQRT1_2]);
+  await s.write("models-src/heat-sink-optimisation/heat-sink-step.glb");
 }
 
 await openfoam();
