@@ -235,6 +235,17 @@ const boxEdges = (l: Lines, a: V3, b: V3) => {
     l.seg(p, q);
 };
 
+/**
+ * Fluent's default pressure colour map, sampled from the legend of the
+ * owner's own Fluent contour (33 steps, min -> max), so the model reads
+ * like the result it illustrates.
+ */
+const FLUENT = ["#0000ff","#0020ff","#0044ff","#0071ff","#008eff","#00a7ff","#00bfff","#00d5ff","#00f0ff","#00fff4","#00ffe0","#00ffce","#00ffbb","#00ffa7","#00ff8f","#00ff73","#00ff3c","#0bff08","#36ff00","#77ff00","#8fff00","#a2ff00","#b9ff00","#ccff00","#e6ff00","#f9ff00","#ffed00","#ffd400","#ffbd00","#ffa400","#ff8600","#ff6500","#ff4200"].map(hex);
+const jet = (t: number): RGB => {
+  const x = Math.min(1, Math.max(0, t)) * (FLUENT.length - 1);
+  const i = Math.min(FLUENT.length - 2, Math.floor(x)), f = x - i;
+  return toLin([0, 1, 2].map((k) => FLUENT[i][k] + (FLUENT[i + 1][k] - FLUENT[i][k]) * f) as RGB);
+};
 const OUTLINE = toLin([0.92, 0.92, 0.92]); // ParaView's white "Outline" representation
 const EDGE = toLin([0.06, 0.07, 0.09]); // "Surface With Edges" edge colour
 
@@ -406,13 +417,14 @@ function fanP(w: Extract<Wave, { kind: "fan" }>, phi: number) {
 
 async function airfoil() {
   const s = new Scene();
-  // Matched to the Fluent Mach 3 contour: its extremes (1.484e5 / 3.574e4 Pa,
-  // ratio 4.15) and the undisturbed region over the upper front face give
-  // deflection 2*eps = 9.12 deg with the upper front face parallel to the
-  // flow, i.e. alpha = eps = 4.56 deg, t/c = 0.080, p_inf ~ 76.6 kPa.
-  // As in the Fluent case the airfoil sits level and the freestream comes
-  // in at alpha; the field is solved in the flow frame and rotated back.
-  const M1 = 3.0, eps = (4.56 * Math.PI) / 180, alpha = eps;
+  // Fitted to the owner's Fluent Mach 3 pressure contour: colours read off
+  // its legend at freestream (70.5 kPa), behind the upper (82) and lower
+  // (>=148) leading-edge shocks, and behind the upper (36.7) and lower (50)
+  // shoulder fans; least squares over M = 3 shock-expansion theory gives
+  // half-angle eps = 6.02 deg (t/c 0.105, as drawn) and alpha = 2.77 deg.
+  // As in Fluent the airfoil sits level and the freestream comes in at
+  // alpha; the field is solved in the flow frame and rotated back.
+  const M1 = 3.0, eps = (6.02 * Math.PI) / 180, alpha = (2.77 * Math.PI) / 180;
   const h = 0.5 * Math.tan(eps);
   // body -> flow frame (flow along +x): rotate by -alpha
   const toFlow = (x: number, y: number): [number, number] => [x * Math.cos(alpha) + y * Math.sin(alpha), -x * Math.sin(alpha) + y * Math.cos(alpha)];
@@ -459,13 +471,17 @@ async function airfoil() {
   };
   const all = [1, -1].flatMap((k) => sides[k as 1 | -1].states.map((q) => q.p));
   const pmin = Math.min(...all), pmax = Math.max(...all);
-  console.log(`  airfoil: p/p_inf from ${pmin.toFixed(3)} to ${pmax.toFixed(3)} (Fluent: 0.467-1.938 at p_inf 76.6 kPa)`);
+  const P_INF = 70.5e3;
+  console.log(`  airfoil: p from ${((pmin * P_INF) / 1e3).toFixed(1)} to ${((pmax * P_INF) / 1e3).toFixed(1)} kPa (Fluent legend 35.7-148.4 kPa)`);
+  // Colour on the Fluent legend's own range, so the picture reads like it.
+  const lo = 35.74e3 / P_INF, hi = 148.4e3 / P_INF;
 
   // Field on a fine node grid in the BODY frame, then smeared like a
   // shock-capturing solver: a few cells near the body, more far away where
   // the mesh coarsens.
-  const X0 = -0.8, X1 = 2.6, Y0 = -1.0, Y1 = 0.75, TH = 0.03;
-  const NU = 260, NV = 134;
+  // Framed like the Fluent view: 4.95 x 2.6 chords, leading edge 1.58 chords in.
+  const X0 = -1.58, X1 = 3.37, Y0 = -1.35, Y1 = 1.25, TH = 0.04;
+  const NU = 300, NV = 158;
   const inBody = (x: number, y: number) => x > 0 && x < 1 && Math.abs(y) < (x < 0.5 ? x : 1 - x) * 2 * h;
   const raw = new Float32Array((NU + 1) * (NV + 1));
   for (let j = 0; j <= NV; j++)
@@ -473,19 +489,19 @@ async function airfoil() {
       const x = X0 + (i / NU) * (X1 - X0), y = Y0 + (j / NV) * (Y1 - Y0);
       raw[j * (NU + 1) + i] = inBody(x, y) ? 1 : pFlow(...toFlow(x, y));
     }
-  const near = blur(raw, NU, NV, 0.9), far = blur(raw, NU, NV, 3.5);
+  const near = blur(raw, NU, NV, 0.8), far = blur(raw, NU, NV, 4);
   const field = new Float32Array(raw.length);
   for (let j = 0; j <= NV; j++)
     for (let i = 0; i <= NU; i++) {
       const x = X0 + (i / NU) * (X1 - X0), y = Y0 + (j / NV) * (Y1 - Y0);
       const r = Math.hypot(x - 0.5, y);
-      const w = Math.min(1, Math.max(0, (r - 0.5) / 1.6));
+      const w = Math.min(1, Math.max(0, (r - 0.5) / 2.2));
       const k = j * (NU + 1) + i;
       field[k] = near[k] + (far[k] - near[k]) * w;
     }
-  const BODY = toLin(hex("#c8c8c8"));
+  const BODY = toLin(hex("#b9c6dc"));
   slab(s, X0, X1, Y0, Y1, TH, NU, NV, (x, y, i, j) =>
-    inBody(x, y) ? BODY : coolwarm((field[j * (NU + 1) + i] - pmin) / (pmax - pmin)));
+    inBody(x, y) ? BODY : jet((field[j * (NU + 1) + i] - lo) / (hi - lo)));
 
   // The airfoil, level, through the slab.
   const wing = new Geo();
@@ -504,7 +520,7 @@ async function airfoil() {
     if (nz > 0) { wing.tri(ids[0], ids[2], ids[1]); wing.tri(ids[0], ids[3], ids[2]); }
     else { wing.tri(ids[0], ids[1], ids[2]); wing.tri(ids[0], ids[2], ids[3]); }
   }
-  s.addGeo(wing, s.material({ rough: 0.5 }));
+  s.addGeo(wing, s.material({ unlit: true }));
   await s.write("models-src/airfoil-shape-optimization/diamond-airfoil-m3-2d.glb");
 }
 
