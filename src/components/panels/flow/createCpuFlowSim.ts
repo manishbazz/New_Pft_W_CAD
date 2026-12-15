@@ -18,6 +18,8 @@ import {
   FLOW_SMOKE_BAND_MARGIN,
   FLOW_SOR_OMEGA,
   FLOW_SOR_PASSES,
+  FLOW_SOR_PASSES_MOVING,
+  FLOW_BODY_MAX_SPEED,
   FLOW_STRIPE_SPACING,
   FLOW_STRIPE_WIDTH,
   FLOW_TIME_SCALE,
@@ -201,7 +203,7 @@ export function createCpuFlowSim(
     return solid[j] ? self : p[j];
   }
 
-  function project() {
+  function project(passes: number) {
     for (let y = 0; y < NY; y++) {
       for (let x = 0; x < NX; x++) {
         const i = idx(x, y);
@@ -217,7 +219,7 @@ export function createCpuFlowSim(
       }
     }
     // Red-black SOR, warm-started (p is kept from the previous step).
-    for (let pass = 0; pass < FLOW_SOR_PASSES; pass++) {
+    for (let pass = 0; pass < passes; pass++) {
       const color = pass & 1;
       for (let y = 0; y < NY; y++) {
         for (let x = (y + color) & 1; x < NX; x += 2) {
@@ -274,6 +276,16 @@ export function createCpuFlowSim(
       const k = followFraction(0.12, FLOW_MAX_SUBSTEP_DT, dt);
       bodyFracX += (targetFracX - bodyFracX) * k;
       bodyFracY += (targetFracY - bodyFracY) * k;
+      // Speed cap (see FLOW_BODY_MAX_SPEED): beyond ~3 U the pressure solve
+      // can't keep the flow incompressible around the moving body.
+      const mx = bodyFracX * NX - prevX;
+      const my = bodyFracY * NY - prevY;
+      const dist = Math.hypot(mx, my);
+      const lim = FLOW_BODY_MAX_SPEED * dt;
+      if (dist > lim) {
+        bodyFracX = (prevX + (mx * lim) / dist) / NX;
+        bodyFracY = (prevY + (my * lim) / dist) / NY;
+      }
     }
     bodyVelX = (bodyFracX * NX - prevX) / dt;
     bodyVelY = (bodyFracY * NY - prevY) / dt;
@@ -285,7 +297,7 @@ export function createCpuFlowSim(
     diffuse(tu, u, FLOW_NU * dt);
     diffuse(tv, v, FLOW_NU * dt);
     applyVelBC();
-    project();
+    project(Math.hypot(bodyVelX, bodyVelY) > 0.05 ? FLOW_SOR_PASSES_MOVING : FLOW_SOR_PASSES);
     applyVelBC();
 
     advect(dye, tdye, hdye, dt);

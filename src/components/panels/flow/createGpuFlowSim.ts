@@ -28,6 +28,8 @@ import {
   FLOW_SMOKE_BAND_MARGIN,
   FLOW_SOR_OMEGA,
   FLOW_SOR_PASSES,
+  FLOW_SOR_PASSES_MOVING,
+  FLOW_BODY_MAX_SPEED,
   FLOW_STRIPE_SPACING,
   FLOW_STRIPE_WIDTH,
   FLOW_TIME_SCALE,
@@ -446,6 +448,16 @@ export function createGpuFlowSim(
       const k = followFraction(0.12, FLOW_MAX_SUBSTEP_DT, dt);
       bodyFracX += (targetFracX - bodyFracX) * k;
       bodyFracY += (targetFracY - bodyFracY) * k;
+      // Speed cap (see FLOW_BODY_MAX_SPEED): beyond ~3 U the pressure solve
+      // can't keep the flow incompressible around the moving body.
+      const mx = bodyFracX * NX - prevX;
+      const my = bodyFracY * NY - prevY;
+      const dist = Math.hypot(mx, my);
+      const lim = FLOW_BODY_MAX_SPEED * dt;
+      if (dist > lim) {
+        bodyFracX = (prevX + (mx * lim) / dist) / NX;
+        bodyFracY = (prevY + (my * lim) / dist) / NY;
+      }
     }
     bodyVelX = (bodyFracX * NX - prevX) / dt;
     bodyVelY = (bodyFracY * NY - prevY) / dt;
@@ -461,7 +473,8 @@ export function createGpuFlowSim(
     run(progs!.divergence, divergence, (u) => tex(0, v.read.texture, u.uVel));
     // Warm start: pressure is NOT cleared, so each step's SOR passes refine
     // the previous solution instead of starting from zero.
-    for (let i = 0; i < FLOW_SOR_PASSES; i++) {
+    const passes = Math.hypot(bodyVelX, bodyVelY) > 0.05 ? FLOW_SOR_PASSES_MOVING : FLOW_SOR_PASSES;
+    for (let i = 0; i < passes; i++) {
       run(progs!.sor, pressure!.write, (u) => {
         tex(0, pressure!.read.texture, u.uPressure);
         tex(1, divergence!.texture, u.uDivergence);
