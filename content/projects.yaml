@@ -15,6 +15,7 @@ projects:
     summary: Icepak parametric study — 25 % lighter heat sink at the same thermal performance.
     description: |
       Parametric study in Ansys Icepak of the fin spacing of an AC-charger heat sink. The optimum fin gap of 10.56 mm gave a 25 % weight reduction while keeping the same thermal performance.
+    model: heat-sink-step.glb.enc
 
   vtol-drone:
     title: VTOL Drone
@@ -35,6 +36,7 @@ projects:
     description: |
       Custom solver development and case setups in OpenFOAM. Code on GitHub.
     doc: "https://github.com/manishbazz/openFoam_Solvers_FR"
+    model: rayleigh-benard-2d.glb.enc
 
   suparna-drone:
     title: Suparna Drone
@@ -62,6 +64,7 @@ projects:
     summary: ML-driven shape optimization of a diamond-shaped airfoil (in progress).
     description: |
       Shape optimization of a diamond-shaped airfoil using ML. Requires building a high-accuracy pressure-based CFD model in Ansys Fluent, then using the CFD result (lift-to-drag coefficient) as a reward signal with airfoil dimensions as the target variables.
+    model: diamond-airfoil-m3-2d.glb.enc
     doc: "https://docs.google.com/document/d/1TDga0UedJ3nlezBwUNBzgezcxJIn3PHB/edit?usp=sharing&ouid=100455715208712223028&rtpof=true&sd=true"
 
   indoor-drone:
