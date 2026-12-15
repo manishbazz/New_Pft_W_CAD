@@ -34,20 +34,6 @@ export const FLOW_NU = (FLOW_U_INF * FLOW_DIAMETER) / FLOW_RE;
 export const FLOW_SOR_PASSES = 30;
 export const FLOW_SOR_OMEGA = 1.8;
 
-/**
- * Dragged cylinder. The body used to follow the cursor at up to ~33 U on a
- * fast flick; a 30-pass pressure solve can't keep a body moving that fast
- * divergence-free, so the flow went compressible and the whole field
- * "breathed". Measured headless, flicking the cylinder around (260x72):
- *   no cap, 30 passes:  |Q_out - Q_in| mean 1.26 U*H (126 % of inflow!)
- *   3 U cap, 30 passes: 0.28        3 U cap, 60 passes while moving: 0.07
- * (Q = volume flux through a cross-section; incompressible => equal.)
- * 3 U keeps the drag responsive (canvas width in ~2.5 s) while the solve
- * keeps up. Extra passes run only while the body moves.
- */
-export const FLOW_BODY_MAX_SPEED = 3.0;
-export const FLOW_SOR_PASSES_MOVING = 60;
-
 /** Simulation time units advanced per real second, and max substep. */
 export const FLOW_TIME_SCALE = 35;
 export const FLOW_MAX_SUBSTEP_DT = 0.4;
