@@ -8,7 +8,8 @@
     "build": "node ./node_modules/next/dist/bin/next build",
     "start": "node ./node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 3000",
     "lint": "eslint",
-    "protect-models": "bun scripts/protect-models.ts"
+    "protect-models": "bun scripts/protect-models.ts",
+    "make-cfd-models": "bun scripts/make-cfd-models.ts"
   },
   "dependencies": {
     "@react-three/drei": "^10.7.8",
